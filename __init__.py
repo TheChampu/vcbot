@@ -250,7 +250,7 @@ if PyTgCalls is not None:
 
         for acc_id, acc_data in list(sessions.items()):
             session_str = acc_data.get("session")
-            if not session_str:
+            if not session_str or session_str == getattr(Var, "SESSION", None):
                 continue
 
             p_client = ChampuClient(
