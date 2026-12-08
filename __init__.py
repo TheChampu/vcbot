@@ -35,20 +35,79 @@ VideoQuality = None
 StreamEnded  = None
 
 try:
+    try:
+        asyncio.get_event_loop()
+    except RuntimeError:
+        asyncio.set_event_loop(asyncio.new_event_loop())
+    import ntgcalls
+    if hasattr(ntgcalls, "MediaSource"):
+        if not hasattr(ntgcalls.MediaSource, "Shell"):
+            ntgcalls.MediaSource.Shell = getattr(ntgcalls.MediaSource, "SHELL", None)
+        if not hasattr(ntgcalls.MediaSource, "File"):
+            ntgcalls.MediaSource.File = getattr(ntgcalls.MediaSource, "FILE", None)
+        if not hasattr(ntgcalls.MediaSource, "Device"):
+            ntgcalls.MediaSource.Device = getattr(ntgcalls.MediaSource, "DEVICE", None)
+        if not hasattr(ntgcalls, "InputMode"):
+            ntgcalls.InputMode = ntgcalls.MediaSource
+    elif not hasattr(ntgcalls, "InputMode"):
+        ntgcalls.InputMode = getattr(ntgcalls, "StreamMode", None)
+except Exception:
+    pass
+
+try:
     from pytgcalls import PyTgCalls
     from pytgcalls.types import MediaStream, AudioQuality, VideoQuality, StreamEnded
+    if MediaStream is not None:
+        if hasattr(MediaStream, "Flags"):
+            for attr in ("AUTO_DETECT", "IGNORE", "REQUIRED"):
+                val = getattr(MediaStream.Flags, attr, None)
+                if val is not None and not hasattr(MediaStream, attr):
+                    setattr(MediaStream, attr, val)
+        else:
+            MediaStream.Flags = MediaStream
+
+        # Ensure fallback integer values exist in both places
+        if not hasattr(MediaStream, "AUTO_DETECT"):
+            MediaStream.AUTO_DETECT = 1
+        if not hasattr(MediaStream, "IGNORE"):
+            MediaStream.IGNORE = 2
+        if not hasattr(MediaStream, "REQUIRED"):
+            MediaStream.REQUIRED = 4
+        if not hasattr(MediaStream.Flags, "AUTO_DETECT"):
+            MediaStream.Flags.AUTO_DETECT = 1
+        if not hasattr(MediaStream.Flags, "IGNORE"):
+            MediaStream.Flags.IGNORE = 2
+        if not hasattr(MediaStream.Flags, "REQUIRED"):
+            MediaStream.Flags.REQUIRED = 4
+
+    if PyTgCalls is not None:
+        if not hasattr(PyTgCalls, "play") and hasattr(PyTgCalls, "join_group_call"):
+            PyTgCalls.play = PyTgCalls.join_group_call
+        if not hasattr(PyTgCalls, "leave_call") and hasattr(PyTgCalls, "leave_group_call"):
+            PyTgCalls.leave_call = PyTgCalls.leave_group_call
+        if not hasattr(PyTgCalls, "mute") and hasattr(PyTgCalls, "mute_stream"):
+            PyTgCalls.mute = PyTgCalls.mute_stream
+        if not hasattr(PyTgCalls, "unmute") and hasattr(PyTgCalls, "unmute_stream"):
+            PyTgCalls.unmute = PyTgCalls.unmute_stream
+        if not hasattr(PyTgCalls, "pause") and hasattr(PyTgCalls, "pause_stream"):
+            PyTgCalls.pause = PyTgCalls.pause_stream
+        if not hasattr(PyTgCalls, "resume") and hasattr(PyTgCalls, "resume_stream"):
+            PyTgCalls.resume = PyTgCalls.resume_stream
     LOGS.info("PyTgCalls v3 API loaded successfully.")
 except ImportError as _imp_err:
     LOGS.error(f"Failed to import PyTgCalls: {_imp_err}")
 
 NoActiveGroupCall = Exception
 NotInCallError    = Exception
+GroupCallNotFoundError = Exception
 try:
     from pytgcalls.exceptions import NoActiveGroupCall, NotInCallError
+    GroupCallNotFoundError = NoActiveGroupCall
 except ImportError:
     try:
         from pytgcalls.exceptions import NoActiveGroupCall
         NotInCallError = NoActiveGroupCall
+        GroupCallNotFoundError = NoActiveGroupCall
     except ImportError:
         pass
 
@@ -93,10 +152,17 @@ from strings import get_string
 API_URL = (
     os.environ.get("SHRUTI_API_URL")
     or os.environ.get("YT_API_URL")
+    or udB.get_key("SHRUTI_API_URL")
     or udB.get_key("YT_API_URL")
-    or "https://api01.shrutibots.site"
+    or "https://api.shrutibots.in"
 )
-API_KEY = os.environ.get("SHRUTI_API_KEY", "ShrutiBotsPSfFcjvTLgzCNPn4k3mq")
+API_KEY = (
+    os.environ.get("SHRUTI_API_KEY")
+    or os.environ.get("YT_API_KEY")
+    or udB.get_key("SHRUTI_API_KEY")
+    or udB.get_key("YT_API_KEY")
+    or "ShrutiBotsCCUtPklIdSHkFf6oRpDU"
+)
 
 # ──────────────────────────────────────────────────────────────────────────────
 # Global state
@@ -113,6 +179,8 @@ CLIENTS:      dict = {}           # {chat_id: GroupCallWrapper}
 VC_PLAYOUT_CALLBACKS: dict = {}   # {chat_id: async callback(call, source, mtype)}
 VC_STREAM_FILES:      dict = {}   # {chat_id: current_file_path}
 VC_STREAM_START_TIME: dict = {}   # {chat_id: float_timestamp}
+_VC_API_COOLDOWN_UNTIL: dict = {}
+_VC_API_COOLDOWN_SECONDS: int = 600
 
 import wave
 
@@ -160,6 +228,26 @@ if PyTgCalls is not None:
                 "enabled": True,
             }
 
+        def _safe_start_sync_client(client_obj):
+            if client_obj is None:
+                return
+            try:
+                import inspect
+                res = client_obj.start()
+                if inspect.iscoroutine(res):
+                    try:
+                        loop = asyncio.get_event_loop()
+                    except RuntimeError:
+                        loop = asyncio.new_event_loop()
+                        asyncio.set_event_loop(loop)
+                    if loop.is_running():
+                        asyncio.create_task(res)
+                    else:
+                        loop.run_until_complete(res)
+            except Exception as e:
+                if "already started" not in str(e).lower() and "already running" not in str(e).lower():
+                    raise
+
         for acc_id, acc_data in list(sessions.items()):
             session_str = acc_data.get("session")
             if not session_str:
@@ -175,25 +263,31 @@ if PyTgCalls is not None:
             try:
                 p_client.start()
                 tg_client = PyTgCalls(p_client)
-                tg_client.start()
+                _safe_start_sync_client(tg_client)
                 pyro_vc_clients[acc_id] = p_client
                 pytgcalls_clients[acc_id] = tg_client
                 LOGS.info(f"PyTgCalls multi-client [{acc_id}] started successfully.")
             except Exception as _p_err:
-                LOGS.warning(f"PyTgCalls init failed for [{acc_id}]: {_p_err}. Auto-deleting expired session from DB.")
-                try:
-                    from assistant.vcsession_manager import save_vc_sessions_db
-                    sessions.pop(acc_id, None)
-                    save_vc_sessions_db(sessions)
-                    if acc_id == "acc1":
-                        udB.del_key("VC_SESSION")
-                except Exception as _pop_err:
-                    LOGS.debug(f"Auto-delete session note: {_pop_err}")
+                LOGS.warning(f"PyTgCalls init note for [{acc_id}]: {_p_err}")
+
+        # Always register main client if vcClient is available so multi-account pooling is active
+        if vcClient is not None and "main" not in pytgcalls_clients:
+            try:
+                main_tg = PyTgCalls(vcClient)
+                _safe_start_sync_client(main_tg)
+                pytgcalls_clients["main"] = main_tg
+                pyro_vc_clients["main"] = vcClient
+                LOGS.info("PyTgCalls main client started successfully.")
+            except Exception as _main_err:
+                LOGS.warning(f"PyTgCalls main client start note: {_main_err}")
 
         # Set default pyro_vc_client and pytgcalls_client for backward compatibility
         if "acc1" in pytgcalls_clients:
             pytgcalls_client = pytgcalls_clients["acc1"]
             pyro_vc_client = pyro_vc_clients.get("acc1")
+        elif "main" in pytgcalls_clients:
+            pytgcalls_client = pytgcalls_clients["main"]
+            pyro_vc_client = pyro_vc_clients.get("main")
         elif pytgcalls_clients:
             first_key = list(pytgcalls_clients.keys())[0]
             pytgcalls_client = pytgcalls_clients[first_key]
@@ -201,7 +295,7 @@ if PyTgCalls is not None:
         elif vcClient is not None:
             try:
                 pytgcalls_client = PyTgCalls(vcClient)
-                pytgcalls_client.start()
+                _safe_start_sync_client(pytgcalls_client)
             except Exception as _fallback_err:
                 LOGS.warning(f"PyTgCalls main fallback start note: {_fallback_err}")
 
@@ -209,34 +303,56 @@ if PyTgCalls is not None:
         LOGS.exception(f"PyTgCalls multi-client pool start note: {_pytgcalls_err}")
 
 
-async def get_best_vc_client(chat_id):
+async def get_best_vc_client(chat_id, purpose="music", exclude_client=None):
     """
-    Dynamically picks the best VC client for a group chat:
+    Dynamically picks the best VC client for a group chat based on configured roles and group presence:
     1. Checks enabled VC Assistant accounts (acc1, acc2...).
-    2. If an enabled account is a member of chat_id -> uses its PyTgCalls client.
-    3. If no enabled assistant is in chat_id or toggled OFF -> uses Main Account PyTgCalls client.
+    2. Prioritizes accounts whose assigned role matches 'purpose' (or 'auto').
+    3. If an enabled account is a member of chat_id -> uses its PyTgCalls client.
+    4. If no enabled assistant is in chat_id or toggled OFF -> uses Main Account PyTgCalls client.
+    If exclude_client is specified, ensures the returned client is NOT equal to exclude_client.
     """
+    if not isinstance(purpose, str):
+        exclude_client = purpose
+        purpose = "music"
+
     try:
-        from assistant.vcsession_manager import get_vc_sessions_db
+        from assistant.vcsession_manager import get_vc_sessions_db, get_main_account_config
         sessions = get_vc_sessions_db()
+        main_cfg = get_main_account_config()
 
-        for acc_id, acc_data in sessions.items():
-            if not acc_data.get("enabled", True):
-                continue  # Bypassed / Turned OFF
+        # Prioritize matching role first, then auto-dynamic
+        for target_role in [purpose, "auto"]:
+            for acc_id, acc_data in sessions.items():
+                if not acc_data.get("enabled", True):
+                    continue
+                acc_role = acc_data.get("role", "auto")
+                if acc_role == "standby":
+                    continue
+                if target_role != "auto" and acc_role != target_role:
+                    continue
 
-            tg_call = pytgcalls_clients.get(acc_id)
-            p_client = pyro_vc_clients.get(acc_id)
+                tg_call = pytgcalls_clients.get(acc_id)
+                p_client = pyro_vc_clients.get(acc_id)
 
-            if tg_call and p_client:
-                try:
-                    if hasattr(p_client, "me") and p_client.me:
-                        member = await p_client.get_chat_member(chat_id, p_client.me.id)
-                        if member:
-                            return tg_call, p_client
-                except Exception:
-                    pass
+                if tg_call and p_client:
+                    if exclude_client is not None and (tg_call is exclude_client or tg_call == exclude_client):
+                        continue
+                    try:
+                        if hasattr(p_client, "me") and p_client.me:
+                            member = await p_client.get_chat_member(chat_id, p_client.me.id)
+                            if member:
+                                return tg_call, p_client
+                    except Exception:
+                        pass
     except Exception as ex:
         LOGS.debug(f"get_best_vc_client note: {ex}")
+
+    # If exclude_client is specified and matches default pytgcalls_client, pick another client from pool
+    if exclude_client is not None:
+        for k, cl in pytgcalls_clients.items():
+            if cl is not exclude_client and cl != exclude_client:
+                return cl, pyro_vc_clients.get(k) or vcClient
 
     # Fallback to default/main client
     return pytgcalls_client, pyro_vc_client or vcClient
@@ -300,8 +416,9 @@ class GroupCallWrapper:
     GroupCall API that play.py, controls.py, vctools.py etc. rely on.
     """
 
-    def __init__(self, chat_id: int) -> None:
+    def __init__(self, chat_id: int, custom_tg_call=None) -> None:
         self._chat_id = chat_id
+        self._custom_tg_call = custom_tg_call
 
     # ── State ──────────────────────────────────────────────────────────────
 
@@ -316,6 +433,8 @@ class GroupCallWrapper:
         pass
 
     async def get_tg_call(self):
+        if self._custom_tg_call is not None:
+            return self._custom_tg_call
         try:
             tg_call, _ = await get_best_vc_client(self._chat_id)
             if tg_call:
@@ -329,16 +448,26 @@ class GroupCallWrapper:
 
     # ── Stream builders ────────────────────────────────────────────────────
 
-    def _audio_stream(self, path: str) -> "MediaStream":
-        ff_params = (
+    def _audio_stream(self, path: str, extra_ffmpeg_params: str = None) -> "MediaStream":
+        base_ff = (
             "-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5 "
             "-ss 0 -probesize 10000000 -analyzeduration 10000000"
+            if path.startswith("http") else ""
         )
+        if extra_ffmpeg_params:
+            clean_extra = extra_ffmpeg_params.strip()
+            if "-af" in clean_extra and "-a:mid" not in clean_extra:
+                clean_extra = f"-a:mid {clean_extra}"
+            ff_params = f"{base_ff} {clean_extra}".strip()
+        else:
+            ff_params = base_ff or None
+
         return MediaStream(
             path,
+            audio_path=path,
             audio_parameters=AudioQuality.HIGH,
             video_flags=MediaStream.Flags.IGNORE,
-            ffmpeg_parameters=ff_params if path.startswith("http") else None,
+            ffmpeg_parameters=ff_params,
         )
 
     def _video_stream(self, path: str, with_audio: bool = True) -> "MediaStream":
@@ -359,7 +488,7 @@ class GroupCallWrapper:
 
     # ── Call control ────────────────────────────────────────────────────────
 
-    async def join(self, chat_id: int) -> None:
+    async def join(self, chat_id: int, with_video: bool = False) -> None:
         """Join (or create) a voice chat using 1s silent audio."""
         tg_call = await self.get_tg_call()
         if tg_call is None:
@@ -368,27 +497,33 @@ class GroupCallWrapper:
         VC_STREAM_FILES[chat_id] = silence
         VC_STREAM_START_TIME[chat_id] = time()
         try:
-            await tg_call.play(
-                chat_id,
-                MediaStream(
+            if with_video:
+                stream = MediaStream(
                     silence,
-                    video_flags=MediaStream.Flags.IGNORE,
-                ),
-            )
+                    audio_parameters=AudioQuality.HIGH,
+                    video_parameters=VideoQuality.HD_720p,
+                    video_flags=MediaStream.AUTO_DETECT,
+                )
+            else:
+                stream = MediaStream(
+                    silence,
+                    video_flags=MediaStream.IGNORE,
+                )
+            await tg_call.play(chat_id, stream)
         except Exception as e:
             LOGS.warning(f"GroupCallWrapper.join({chat_id}) error: {e}")
             raise
         if chat_id not in ACTIVE_CALLS:
             ACTIVE_CALLS.append(chat_id)
 
-    async def start_audio(self, path: str) -> None:
+    async def start_audio(self, path: str, extra_ffmpeg_params: str = None) -> None:
         """Start (or switch to) streaming audio from *path* (file or URL)."""
         tg_call = await self.get_tg_call()
         if tg_call is None:
             raise RuntimeError("PyTgCalls client not initialised.")
         VC_STREAM_FILES[self._chat_id] = path
         VC_STREAM_START_TIME[self._chat_id] = time()
-        stream = self._audio_stream(path)
+        stream = self._audio_stream(path, extra_ffmpeg_params=extra_ffmpeg_params)
         try:
             await tg_call.play(self._chat_id, stream)
             if self._chat_id not in ACTIVE_CALLS:
@@ -471,13 +606,6 @@ class GroupCallWrapper:
             await self.start_audio(path)
         else:
             await self.join(self._chat_id)
-        if self._chat_id in ACTIVE_CALLS:
-            ACTIVE_CALLS.remove(self._chat_id)
-        path = VC_STREAM_FILES.get(self._chat_id)
-        if path:
-            await self.start_audio(path)
-        else:
-            await self.join(self._chat_id)
 
     def restart_playout(self) -> None:
         """Re-play the current song from the beginning."""
@@ -500,14 +628,14 @@ def VC_AUTHS() -> list:
 # ──────────────────────────────────────────────────────────────────────────────
 
 class Player:
-    def __init__(self, chat: int, event=None, video: bool = False) -> None:
+    def __init__(self, chat: int, event=None, video: bool = False, custom_tg_call=None) -> None:
         self._chat         = chat
         self._current_chat = event.chat_id if event else LOG_CHANNEL
         self._video        = video
-        if CLIENTS.get(chat):
+        if CLIENTS.get(chat) and custom_tg_call is None:
             self.group_call = CLIENTS[chat]
         else:
-            self.group_call = GroupCallWrapper(chat)
+            self.group_call = GroupCallWrapper(chat, custom_tg_call=custom_tg_call)
             CLIENTS[chat]   = self.group_call
 
     async def make_vc_active(self):
@@ -861,95 +989,196 @@ async def get_from_queue(chat_id: int):
 # Download / stream helpers
 # ──────────────────────────────────────────────────────────────────────────────
 
-def _get_cookie_file() -> str:
+_VC_COOKIE_COOLDOWN_UNTIL: dict = {}
+_VC_COOKIE_COOLDOWN_SECONDS = 1800.0
+_LAST_VC_COOKIE_FILE: str = ""
+
+
+def _all_cookie_files() -> list:
+    try:
+        from assistant.cookies_manager import restore_cookies_from_db
+        restore_cookies_from_db()
+    except Exception:
+        pass
+    out = []
     cookies_dir = os.path.join(os.getcwd(), "resources", "cookies")
     if os.path.isdir(cookies_dir):
         for f in sorted(os.listdir(cookies_dir)):
             p = os.path.join(cookies_dir, f)
-            if os.path.isfile(p) and (f.endswith(".txt") or f.endswith(".json")):
-                return p
-    return ""
+            if os.path.isfile(p) and (f.endswith(".txt") or f.endswith(".json")) and os.path.getsize(p) > 0:
+                out.append(p)
+    for name in ("cookies.txt", "youtube.cookies", "youtube_cookies.txt"):
+        p = os.path.join(os.getcwd(), name)
+        if os.path.isfile(p) and os.path.getsize(p) > 0 and p not in out:
+            out.append(p)
+    now = time()
+    fresh = [p for p in out if now >= _VC_COOKIE_COOLDOWN_UNTIL.get(p, 0.0)]
+    ordered = fresh if fresh else out
+    if _LAST_VC_COOKIE_FILE and _LAST_VC_COOKIE_FILE in ordered:
+        ordered.remove(_LAST_VC_COOKIE_FILE)
+        ordered.insert(0, _LAST_VC_COOKIE_FILE)
+    return ordered
+
+
+def _get_cookie_file() -> str:
+    files = _all_cookie_files()
+    return files[0] if files else ""
 
 
 async def get_stream_link(ytlink: str, video: bool = False) -> str:
-    """Return direct playable stream URL via Shruti API, YoutubeDL Python API, or yt-dlp CLI (with cookies & download fallback)."""
+    """Return direct playable stream URL via Shruti API, YoutubeDL Python API, or yt-dlp CLI (with multi-client & multi-cookie fallback)."""
+    global _LAST_VC_COOKIE_FILE
     if os.path.exists(ytlink):
         return ytlink
 
-    cookie_file = _get_cookie_file()
-    cookie_cli = f'--cookies "{cookie_file}"' if cookie_file else ""
+    cookie_files = _all_cookie_files()
 
-    # 1. Try Shruti API (Server-side stream bypass API)
-    try:
-        api_type = "video" if video else "audio"
-        api_stream_url = f"{API_URL.rstrip('/')}/download?url={quote(ytlink)}&type={api_type}&api_key={API_KEY}"
-        headers = {
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-            "Range": "bytes=0-100",
-        }
-        async with httpx.AsyncClient(timeout=8.0, follow_redirects=True) as client:
-            resp = await client.get(api_stream_url, headers=headers)
-            if resp.status_code in (200, 206):
-                return api_stream_url
-    except Exception as api_err:
-        LOGS.warning(f"Shruti API stream fetch note: {api_err}")
+    # 1. Try Shruti API (ordered custom URL -> live default https://api.shrutibots.in)
+    api_candidates = []
+    raw_url = (
+        os.environ.get("SHRUTI_API_URL")
+        or os.environ.get("YT_API_URL")
+        or udB.get_key("SHRUTI_API_URL")
+        or udB.get_key("YT_API_URL")
+        or API_URL
+    ).strip().rstrip("/")
+    raw_key = (
+        os.environ.get("SHRUTI_API_KEY")
+        or os.environ.get("YT_API_KEY")
+        or udB.get_key("SHRUTI_API_KEY")
+        or udB.get_key("YT_API_KEY")
+        or API_KEY
+    ).strip()
+    live_default = ("https://api.shrutibots.in", "ShrutiBotsCCUtPklIdSHkFf6oRpDU")
+    if raw_url and "api01.shrutibots.site" not in raw_url.lower():
+        eff_key = live_default[1] if (raw_url == live_default[0] and raw_key in ("", "ShrutiBotsPSfFcjvTLgzCNPn4k3mq")) else raw_key
+        api_candidates.append((raw_url, eff_key))
+    if live_default not in api_candidates:
+        api_candidates.append(live_default)
 
-    # 2. Try YoutubeDL Python API with verified mobile player clients & cookies
-    if YoutubeDL is not None:
+    api_target = ytlink
+    m_yt = re.search(
+        r"(?:youtube\.com/(?:watch\?(?:.*&)?v=|shorts/|live/|embed/)|youtu\.be/)([A-Za-z0-9_-]{6,15})",
+        ytlink,
+    )
+    if m_yt:
+        api_target = f"https://www.youtube.com/watch?v={m_yt.group(1)}"
+
+    for cand_url, cand_key in api_candidates:
+        if time() < _VC_API_COOLDOWN_UNTIL.get(cand_url, 0.0):
+            continue
         try:
-            loop = asyncio.get_event_loop()
-            def _extract():
+            api_type = "video" if video else "audio"
+            api_stream_url = f"{cand_url}/download?url={quote(api_target)}&type={api_type}&api_key={cand_key}"
+            headers = {
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+                "Range": "bytes=0-100",
+                "x-api-key": cand_key,
+                "Authorization": f"Bearer {cand_key}",
+            }
+            async with httpx.AsyncClient(timeout=20.0, follow_redirects=True) as client:
+                resp = await client.get(api_stream_url, headers=headers)
+                ctype = (resp.headers.get("content-type") or "").lower()
+                if resp.status_code in (200, 206) and not any(t in ctype for t in ("application/json", "text/html", "text/plain")):
+                    return api_stream_url
+        except Exception as api_err:
+            err_low = str(api_err).lower()
+            is_conn_err = any(
+                k in err_low
+                for k in (
+                    "name or service not known",
+                    "getaddrinfo failed",
+                    "nodename",
+                    "connection refused",
+                    "cannot connect",
+                    "connecterror",
+                    "connecttimeout",
+                )
+            )
+            if is_conn_err:
+                _VC_API_COOLDOWN_UNTIL[cand_url] = time() + _VC_API_COOLDOWN_SECONDS
+                LOGS.info(f"VC API host {cand_url} unreachable; skipping for {_VC_API_COOLDOWN_SECONDS}s ({api_err})")
+            else:
+                LOGS.warning(f"Shruti API stream fetch note: {api_err}")
+
+    def _pick_url_from_info(info):
+        if not info:
+            return None
+        if info.get("url"):
+            return info["url"]
+        formats = info.get("formats", [])
+        if video:
+            muxed = [f for f in formats if f.get("acodec") != "none" and f.get("vcodec") != "none" and f.get("url")]
+            if muxed:
+                return muxed[-1]["url"]
+        else:
+            audio_formats = [f for f in formats if f.get("acodec") != "none" and f.get("url")]
+            if audio_formats:
+                return audio_formats[-1]["url"]
+        with_url = [f for f in formats if f.get("url")]
+        if with_url:
+            return with_url[-1]["url"]
+        return None
+
+    # 2. Try YoutubeDL Python API with cookie rotation & multi-client bot bypass
+    if YoutubeDL is not None:
+        loop = asyncio.get_event_loop()
+        attempts = [(cf, ["web", "mweb", "tv_embedded"]) for cf in cookie_files] + [
+            (None, ["tv_embedded", "ios"]),
+            (None, ["android_vr", "mweb"]),
+            (None, ["web"]),
+        ]
+        last_ex = None
+        for cf, clients in attempts:
+            def _extract(cfile=cf, client_list=clients):
                 ydl_opts = {
                     "format": "bestvideo+bestaudio/best" if video else "bestaudio/best",
                     "quiet": True,
                     "no_warnings": True,
+                    "noplaylist": True,
                     "nocheckcertificate": True,
                     "geo_bypass": True,
-                    "extractor_args": {
-                        "youtube": {
-                            "player_client": ["android_vr", "android"]
-                        }
-                    },
+                    "extractor_args": {"youtube": {"player_client": client_list}},
                 }
-                if cookie_file:
-                    ydl_opts["cookiefile"] = cookie_file
-
+                if cfile:
+                    ydl_opts["cookiefile"] = cfile
                 with YoutubeDL(ydl_opts) as ydl:
-                    info = ydl.extract_info(ytlink, download=False)
-                    if info:
-                        if info.get("url"):
-                            return info["url"]
-                        formats = info.get("formats", [])
-                        audio_formats = [f for f in formats if f.get("acodec") != "none"]
-                        if audio_formats:
-                            return audio_formats[-1]["url"]
-                        if formats:
-                            return formats[-1]["url"]
-                    return None
-            stream_url = await loop.run_in_executor(None, _extract)
-            if stream_url:
-                return stream_url
-        except Exception as ex:
-            LOGS.warning(f"YoutubeDL Python extraction failed for {ytlink}: {ex}")
+                    return _pick_url_from_info(ydl.extract_info(ytlink, download=False))
 
-    # 3. Fallback to CLI yt-dlp -g with android_vr,android
+            try:
+                stream_url = await loop.run_in_executor(None, _extract)
+                if stream_url:
+                    if cf:
+                        _LAST_VC_COOKIE_FILE = cf
+                    return stream_url
+            except Exception as ex:
+                last_ex = ex
+                err_l = str(ex).lower()
+                if cf and ("not a bot" in err_l or "cookie" in err_l or "expired" in err_l):
+                    _VC_COOKIE_COOLDOWN_UNTIL[cf] = time() + _VC_COOKIE_COOLDOWN_SECONDS
+                continue
+        if last_ex:
+            LOGS.warning(f"YoutubeDL Python extraction failed for {ytlink}: {last_ex}")
+
+    # 3. Fallback to CLI yt-dlp -g across resilient clients
     fmt = "bestvideo+bestaudio/best" if video else "bestaudio/best"
-    out, _ = await bash(
-        f'yt-dlp -g -f "{fmt}" {cookie_cli} --no-warnings --no-check-certificates --extractor-args "youtube:player_client=android_vr,android" -- "{ytlink}"'
-    )
-    lines = [l.strip() for l in (out or "").splitlines() if l.strip()]
-    if lines:
-        return lines[0]
+    cookie_file = cookie_files[0] if cookie_files else ""
+    cookie_cli = f'--cookies "{cookie_file}"' if cookie_file else ""
+    for client_arg, c_flag in (
+        ('--extractor-args "youtube:player_client=tv_embedded,ios"', ""),
+        ('--extractor-args "youtube:player_client=android_vr,mweb"', ""),
+        ('--extractor-args "youtube:player_client=web,mweb"', cookie_cli),
+    ):
+        if c_flag == "" and client_arg.startswith('--extractor-args "youtube:player_client=web') and not cookie_cli:
+            continue
+        out, _ = await bash(
+            f'yt-dlp -g -f "{fmt}" {c_flag} --no-playlist --no-warnings --no-check-certificates {client_arg} -- "{ytlink}"'
+        )
+        lines = [l.strip() for l in (out or "").splitlines() if l.strip()]
+        if lines:
+            return lines[0]
 
-    # Try yt-dlp -g without extractor args
-    out_alt, _ = await bash(
-        f'yt-dlp -g -f "{fmt}" {cookie_cli} --no-warnings --no-check-certificates -- "{ytlink}"'
-    )
-    lines_alt = [l.strip() for l in (out_alt or "").splitlines() if l.strip()]
-    if lines_alt:
-        return lines_alt[0]
-
-    # 4. Final Fallback: Download audio locally into downloads/ with android_vr client
+    # 4. Final Fallback: Download audio locally into downloads/
     os.makedirs("downloads", exist_ok=True)
     import hashlib
     file_id = hashlib.md5(ytlink.encode()).hexdigest()[:10]
@@ -960,7 +1189,7 @@ async def get_stream_link(ytlink: str, video: bool = False) -> str:
 
     dl_cmd = (
         f'yt-dlp -f "bestaudio/best" {cookie_cli} --no-warnings --no-check-certificates '
-        f'--extractor-args "youtube:player_client=android_vr,android" '
+        f'--extractor-args "youtube:player_client=tv_embedded,android_vr,ios" '
         f'--no-playlist -o "{out_file}" -- "{ytlink}"'
     )
     await bash(dl_cmd)

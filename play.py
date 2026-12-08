@@ -240,8 +240,11 @@ async def radio_mirchi(e):
     await xx.delete()
 
 
-@vc_asst("(live|ytlive)")
+@vc_asst(r"(?:live|ytlive)(?:\s+.*|$)")
 async def live_stream(e):
+    cmd = (e.text or "").split()[0]
+    if any(x in cmd for x in ["livestatus", "updatelive", "stoplive"]):
+        return
     xx = await e.eor(get_string("com_1"))
     if len(e.text.split()) <= 1:
         return await xx.eor("Are You Kidding Me?\nWhat to Play?")
